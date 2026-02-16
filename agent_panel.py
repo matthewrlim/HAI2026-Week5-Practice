@@ -16,6 +16,9 @@ DEFAULT_STATE = {
     "agent_df": None,
     "agent_chart_specs": [],
     "agent_pending_message": None,
+    "agent_confidence": None,
+    "agent_step_count": 0,
+    "agent_verification_result": None,
 }
 
 def get_state(key):
@@ -29,9 +32,12 @@ def restart_agent(user_question, filtered_df, show_chart=False):
     set_state("agent_events", [])
     set_state("agent_chart_specs", [])
     set_state("agent_pending_message", None)
+    set_state("agent_confidence", None)
+    set_state("agent_step_count", 0)
+    set_state("agent_verification_result", None)
 
     tools = get_tools(filtered_df)
-    system_content = "You are a data analyst with access to a tool that executes Python code on a movie database."
+    system_content = "You are a data analyst with access to a tool that executes Python code on a movie database. Be thorough in your analysis and always verify your results before presenting them to the user."
 
     if show_chart:
         tools.append(get_chart_tool())
@@ -52,9 +58,13 @@ def run_step(client):
     messages = get_state("agent_messages")
 
     if phase == "thinking":
+        step_count = get_state("agent_step_count") + 1
+        set_state("agent_step_count", step_count)
+
         class Reasoning(BaseModel):
             reason: str = Field(description="Your reasoning about what you know so far and what to do next")
             use_tool: bool = Field(description="True if you need to run code or create a chart, False if you can give the final answer")
+            confidence: float = Field(description="Your confidence in the answer (0.0 to 1.0). Use 1.0 only if you have verified the result.", ge=0.0, le=1.0)
             answer: Optional[str] = Field(default=None, description="Your final answer in one short paragraph. Only provide when use_tool is False.")
 
         response = client.chat.completions.parse(
@@ -62,12 +72,56 @@ def run_step(client):
         )
         reasoning = response.choices[0].message.parsed
         messages.append({"role": "assistant", "content": reasoning.reason})
+        set_state("agent_confidence", reasoning.confidence)
 
         if reasoning.use_tool:
-            get_state("agent_events").append({"type": "thought", "thought": reasoning.reason})
+            get_state("agent_events").append({"type": "thought", "thought": reasoning.reason, "confidence": reasoning.confidence})
             set_state("agent_phase", "acting")
         else:
-            get_state("agent_events").append({"type": "answer", "thought": reasoning.reason, "answer": reasoning.answer})
+            # Before finalizing, check if verification is needed
+            if reasoning.confidence < 0.9 and step_count > 1:
+                get_state("agent_events").append({"type": "pre_verification", "thought": reasoning.reason, "answer": reasoning.answer, "confidence": reasoning.confidence})
+                set_state("agent_phase", "verifying")
+            else:
+                get_state("agent_events").append({"type": "answer", "thought": reasoning.reason, "answer": reasoning.answer, "confidence": reasoning.confidence})
+                set_state("agent_phase", "done")
+
+    elif phase == "verifying":
+        # Agent verifies its answer before presenting
+        class Verification(BaseModel):
+            verification_thought: str = Field(description="Review your previous answer and check for any errors or improvements")
+            is_correct: bool = Field(description="Is the answer correct and complete?")
+            needs_refinement: bool = Field(description="Does the answer need refinement or additional work?")
+            final_answer: Optional[str] = Field(default=None, description="Refined answer if needed, otherwise None")
+
+        messages.append({"role": "user", "content": "Please verify your answer. Check your reasoning and calculations. Is there anything you need to correct or improve?"})
+        
+        response = client.chat.completions.parse(
+            model="gpt-4o-mini", messages=messages, response_format=Verification,
+        )
+        verification = response.choices[0].message.parsed
+        set_state("agent_verification_result", verification)
+        
+        get_state("agent_events").append({
+            "type": "verification", 
+            "thought": verification.verification_thought,
+            "is_correct": verification.is_correct,
+            "needs_refinement": verification.needs_refinement
+        })
+        
+        if verification.needs_refinement:
+            messages.append({"role": "assistant", "content": verification.verification_thought})
+            set_state("agent_phase", "thinking")
+        else:
+            # Use refined answer if provided, otherwise use the previous answer
+            prev_event = next((e for e in reversed(get_state("agent_events")) if e.get("type") == "pre_verification"), None)
+            final_answer = verification.final_answer if verification.final_answer else (prev_event.get("answer") if prev_event else "")
+            get_state("agent_events").append({
+                "type": "answer", 
+                "thought": verification.verification_thought, 
+                "answer": final_answer,
+                "confidence": 1.0  # Verified answers get full confidence
+            })
             set_state("agent_phase", "done")
 
     elif phase == "acting":
@@ -141,7 +195,25 @@ def reject_pending_tools(feedback):
 def render_events():
     for event in get_state("agent_events"):
         if event["type"] == "thought":
-            st.markdown(f"**Thought:** {event['thought']}")
+            confidence = event.get("confidence")
+            if confidence is not None:
+                confidence_pct = int(confidence * 100)
+                color = "green" if confidence >= 0.8 else "orange" if confidence >= 0.6 else "red"
+                st.markdown(f"**Thought:** {event['thought']} <span style='color: {color};'>🔍 Confidence: {confidence_pct}%</span>", unsafe_allow_html=True)
+            else:
+                st.markdown(f"**Thought:** {event['thought']}")
+        elif event["type"] == "pre_verification":
+            st.markdown(f"**Preliminary Answer:** {event.get('answer', 'N/A')}")
+            confidence = event.get("confidence", 0)
+            confidence_pct = int(confidence * 100)
+            st.info(f"⚠️ Confidence: {confidence_pct}% - Initiating verification...")
+        elif event["type"] == "verification":
+            st.markdown("**🔍 Verification Phase:**")
+            st.markdown(f"*{event['thought']}*")
+            if event.get("is_correct"):
+                st.success("✓ Verification passed")
+            if event.get("needs_refinement"):
+                st.warning("⚠ Needs refinement - recalculating...")
         elif event["type"] == "action":
             st.markdown(f"**Action:** `{event['name']}`")
             st.code(event["code"], language="python")
@@ -161,22 +233,45 @@ def render_events():
             st.divider()
         elif event["type"] == "answer":
             st.markdown(f"**Thought:** {event['thought']}")
+            confidence = event.get("confidence", 1.0)
+            if confidence is not None:
+                confidence_pct = int(confidence * 100)
+                if confidence >= 0.9:
+                    st.success(f"✓ High confidence: {confidence_pct}%")
+                elif confidence >= 0.7:
+                    st.info(f"ℹ️ Moderate confidence: {confidence_pct}%")
+                else:
+                    st.warning(f"⚠ Low confidence: {confidence_pct}%")
 
 def render_pending_approval():
-    st.warning("The agent wants to perform the following action:")
-    for tc in get_state("agent_pending_message").tool_calls:
-        args = json.loads(tc.function.arguments)
-        st.markdown(f"**Tool:** `{tc.function.name}`")
-        if tc.function.name == "QueryMovieDB":
-            st.code(args["code"], language="python")
-        elif tc.function.name == "CreateChart":
-            st.code(args["vega_lite_spec"], language="json")
+    st.warning("⚠️ **Action Approval Required**")
+    st.markdown("The agent wants to perform the following action. Please review and approve or reject:")
+    
+    # Add context box
+    with st.container():
+        st.markdown("**📋 Action Details:**")
+        for tc in get_state("agent_pending_message").tool_calls:
+            args = json.loads(tc.function.arguments)
+            
+            if tc.function.name == "QueryMovieDB":
+                st.markdown(f"**Tool:** `{tc.function.name}` - Query the movie database")
+                st.info("This will execute Python code to analyze the movie data.")
+                with st.expander("🔍 View Code to Execute", expanded=True):
+                    st.code(args["code"], language="python")
+                    st.caption("This code will run in a sandboxed environment with access to the filtered data.")
+            elif tc.function.name == "CreateChart":
+                st.markdown(f"**Tool:** `{tc.function.name}` - Create a visualization")
+                st.info("This will generate a chart based on the Vega-Lite specification.")
+                with st.expander("🔍 View Chart Specification", expanded=True):
+                    st.code(args["vega_lite_spec"], language="json")
+                    st.caption("This specification defines the chart type, data, and visual encoding.")
 
+    st.divider()
     btn_col1, btn_col2 = st.columns(2)
     with btn_col1:
-        approved = st.button("Approve", type="primary", use_container_width=True)
+        approved = st.button("✓ Approve", type="primary", use_container_width=True)
     with btn_col2:
-        rejected = st.button("Reject", use_container_width=True)
+        rejected = st.button("✗ Reject", use_container_width=True)
     return approved, rejected
 
 def render_pending_feedback():
@@ -188,7 +283,15 @@ def render_pending_feedback():
     return submitted, feedback
 
 def render_panel():
-    st.subheader("Analysis Results")
+    # Header with progress indicator
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        st.subheader("Analysis Results")
+    with col2:
+        step_count = get_state("agent_step_count")
+        if step_count > 0:
+            st.metric("Steps", step_count)
+    
     container = st.container(height=600)
     actions = {}
     with container:
@@ -197,10 +300,13 @@ def render_panel():
         if phase == "idle":
             st.info("Enter a question and click 'Analyze' to see results.")
 
-        elif phase in ("thinking", "acting"):
+        elif phase in ("thinking", "acting", "verifying"):
             with st.expander("Agent Reasoning Trace", expanded=True):
                 render_events()
-            st.spinner("Agent is thinking...")
+            if phase == "verifying":
+                st.spinner("Agent is verifying results...")
+            else:
+                st.spinner("Agent is thinking...")
 
         elif phase == "awaiting_approval":
             with st.expander("Agent Reasoning Trace", expanded=True):
@@ -230,15 +336,16 @@ def render_panel():
 # ── Lifecycle ──
 
 def agent_panel(client, analyze_button, user_question, filtered_df, show_chart=False):
-    # Phases: idle -> thinking <-> acting -> awaiting_approval -> thinking ... -> done
-    #                                     -> awaiting_feedback -> thinking ... -> done
+    # Phases: idle -> thinking <-> acting -> awaiting_approval -> thinking ... 
+    #                        -> verifying -> done (or back to thinking if refinement needed)
+    #         awaiting_approval -> awaiting_feedback -> thinking ... -> done
     if analyze_button and user_question:
         restart_agent(user_question, filtered_df, show_chart)
 
     actions = render_panel()
 
     phase = get_state("agent_phase")
-    if phase in ("thinking", "acting"):
+    if phase in ("thinking", "acting", "verifying"):
         run_step(client)
         st.rerun()
     elif phase == "awaiting_approval":
